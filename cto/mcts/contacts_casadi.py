@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import casadi as ca
 import numpy as np
 
-from cto.constraints import friction_cone, sliding_friction, contact_surface
+from cto.constraints import friction_cone, sliding_friction, wrench_friction_cone, sliding_wrench_friction_cone
 
 _OFF = 1.0  # penalty on the (unused) local force of switched-off contacts
 _REG = 1e-7  # keeps auxiliary variables well posed (negligible next to the 1e4..1e6 weights)
@@ -24,15 +24,15 @@ def _fz0(params):
 # --------------------------------------------------------------------------- #
 # Contacts
 # --------------------------------------------------------------------------- #
-class EnvironmentContact(object):
+class EnvironmentContactCasadi(object):
     """Fixed body-frame location, variable force, optional sliding friction."""
 
-    def __init__(self, location, orientation, params, type="sticking", sliding_direction=None):
-        self.type = "environment_" + type
+    def __init__(self, location, orientation, params, contact_type="sticking", sliding_direction=None):
+        self.type = "environment_" + contact_type
         self.location = np.asarray(location, dtype=float)
         self.orientation = np.asarray(orientation, dtype=float)
         self.params = params
-        self.kind = type
+        self.kind = contact_type
         self.sliding_direction = sliding_direction
 
     def build(self, opti):
@@ -41,7 +41,7 @@ class EnvironmentContact(object):
         f_local = opti.variable(3)
         opti.set_initial(f_local, [0.0, 0.0, _fz0(self.params)])
         force = self.orientation @ f_local
-        if self.kind == "sticking":
+        if self.kind == "sticking":  # No slipping during object transport!
             friction_cone(opti, f_local, self.params.environment_friction)
         elif self.kind == "sliding":
             sliding_friction(opti, f_local, self.sliding_direction, self.params.environment_friction)
@@ -51,15 +51,65 @@ class EnvironmentContact(object):
         return SimpleNamespace(type=self.type, force=force, torque=torque, cost=cost,
                                location=self.location, f_local=f_local)
 
+    def build_wrench_cones(self, opti: ca.Opti):
+        """Add this contact to `opti`; returns an object with .force .torque .cost"""
+        # 6D local-frame wrench: [fx, fy, fz, tx, ty, tz]
+        w_local = opti.variable(6)
+        opti.set_initial(w_local, [0.0, 0.0, _fz0(self.params), 0.0, 0.0, 0.0])
 
-def environment_contact(location, orientation, params, type="sticking", sliding_direction=None):
-    return EnvironmentContact(location, orientation, params, type, sliding_direction)
+        f_local = w_local[:3]
+        tau_local = w_local[3:]
+
+        # Rotate both force and local contact torque into the body frame
+        # (Note: if self.position is offset from the body CoM, total torque on the body
+        # will also include p x force, typically handled when summing contact wrenches)
+        if self.kind == "sticking":  # No slipping or tipping during object transport!
+            wrench_friction_cone(
+                opti,
+                w_local,
+                self.params.environment_friction,
+                self.params.contact_half_x,
+                self.params.contact_half_y,
+            )
+        elif self.kind == "sliding":
+            # Enforce CoP / yaw bounds even while sliding, alongside sliding force friction
+            sliding_wrench_friction_cone(
+                opti,
+                w_local,
+                self.sliding_direction,
+                self.params.environment_friction,
+                self.params.contact_half_x,
+                self.params.contact_half_y,
+            )
+
+        # Total torque about the body/object reference frame:
+        # 1) Moment from force at offset: r x f
+        # 2) Pure contact patch moment rotated into body frame: R @ tau_local
+        force = self.orientation @ f_local
+        torque = ca.cross(self.location, force) + self.orientation @ tau_local
+
+        # Regularize both forces and contact torques (scale torque weight if needed for units)
+        L = max(self.params.contact_half_x, self.params.contact_half_y, 1e-3)
+        cost = (1e-1 * ca.sumsqr(force)
+                + 1e-1 * ca.sumsqr(tau_local / L)
+                + 1e-2 * ca.sumsqr(torque))
+
+        return SimpleNamespace(
+            type=self.type,
+            force=force,
+            torque=torque,
+            cost=cost,
+            location=self.location,
+            f_local=f_local,
+            tau_local=tau_local,
+            w_local=w_local,
+        )
 
 
-class FixedForceContact(object):
+class FixedForceContactCasadi:
     """Force is a parameter; location is a decision variable on the contact surface.
 
-    Sticking is built into the parametrisation (no equality rows that are 0 == 0 when
+    Sticking is built into the parametrization (no equality rows that are 0 == 0 when
     not sticking, which made the problem over-determined for IPOPT):
 
         w = s * w_prev + (1 - s) * u,      u on the simplex
@@ -104,25 +154,25 @@ class FixedForceContact(object):
             opti.set_value(self.simplices, params.simplices[surface - 1])
 
 
-class FixedLocationContact(object):
+class FixedLocationContactCasadi:
     """Location is a parameter; force is a decision variable inside the friction cone."""
 
     def __init__(self, opti, params):
         self.location = np.zeros(3)
         self.surface = 0
         self.r = opti.parameter(3)
-        self.orn = opti.parameter(3, 3)  # contact->body rotation; zeros when surface == 0
+        self.rot = opti.parameter(3, 3)  # contact->body rotation; zeros when surface == 0
         self.in_contact = opti.parameter()
 
-        # f_local is the force in the contact frame; the original uses f_local = orn^T force,
-        # i.e. force = orn f_local. With orn = 0 the force is exactly 0 (replaces force == in_contact*aux).
+        # f_local is the force in the contact frame; the original uses f_local = rot^T force,
+        # i.e. force = rot f_local. With rot = 0 the force is exactly 0 (replaces force == in_contact*aux).
         self.f_local = opti.variable(3)
-        self.force = self.orn @ self.f_local
+        self.force = self.rot @ self.f_local
         self.torque = ca.cross(self.r, self.force)  # = skew(r) @ force
 
         # bounded force (body frame, elementwise)
         opti.subject_to(opti.bounded(-params.max_force, self.force, params.max_force))
-        # fc must be bounded for ALL contacts: when a contact is off (orn = 0) the box above
+        # fc must be bounded for ALL contacts: when a contact is off (rot = 0) the box above
         # does not touch fc at all, leaving a flat, unbounded direction inside the cone.
         # |force_i| <= M for a rotated force implies |fc_i| <= sqrt(3) M, so this is no restriction.
         fc_max = np.sqrt(3.0) * np.asarray(params.max_force, dtype=float)
@@ -145,13 +195,7 @@ class FixedLocationContact(object):
         opti.set_value(self.r, self.location)
         if surface == 0:
             opti.set_value(self.in_contact, 0.0)
-            opti.set_value(self.orn, np.zeros((3, 3)))
+            opti.set_value(self.rot, np.zeros((3, 3)))
         else:
             opti.set_value(self.in_contact, 1.0)
-            opti.set_value(self.orn, params.contact_frame_orientation[surface - 1])
-
-
-def skew_symetrify(a):
-    # kept for compatibility; CasADi code uses ca.cross directly
-    a1, a2, a3 = a
-    return np.array([[0, -a3, a2], [a3, 0, -a1], [-a2, a1, 0]])
+            opti.set_value(self.rot, params.contact_frame_orientation[surface - 1])

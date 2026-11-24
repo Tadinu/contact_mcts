@@ -13,24 +13,20 @@ Differences from the cvxpy version:
 import casadi as ca
 from dotmap import DotMap
 import numpy as np
-import pinocchio as pin
 
-from cto.mcts.contacts import FixedForceContact, FixedLocationContact
-from cto.trajectory import integrate_trajectory
+from cto.mcts.contacts_casadi import FixedForceContactCasadi, FixedLocationContactCasadi
+from cto.mcts.problems_utils import (initialize_locations, initialize_forces,
+                                     transform_locations_world, transform_forces_world)
 
 # --------------------------------------------------------------------------- #
 # Solver helper
 # --------------------------------------------------------------------------- #
 # All sub-problems are convex QPs (friction pyramid, linear constraints).
-#   "ipopt" (default): reliable (30/30 random plans), same optimum as the cvxpy version
-#   "highs"          : faster, but failed on 2/30 plans in testing -> experimental
-# (daqp / qpoases / proxqp / osqp did not converge reliably through CasADi's SQP wrapper.)
-# QP solvers are run through CasADi's sqpmethod. Select with params.qp_solver = "..."
-# or by changing DEFAULT_SOLVER.
-DEFAULT_SOLVER = "ipopt"
+# (ipopt/highs/daqp/qpoases/proxqp/osqp)
+CASADI_DEFAULT_SOLVER = "proxqp"
 
 
-def _configure_solver(opti, verbose, solver=DEFAULT_SOLVER):
+def _configure_solver(opti, verbose, solver=CASADI_DEFAULT_SOLVER):
     if solver == "ipopt":
         opti.solver("ipopt", {"print_time": False,
                               "expand": True,  # MX -> SX: much faster function evaluation
@@ -89,7 +85,7 @@ class _DebugSol(object):
         return self.opti.debug.value(expr)
 
 
-def _solve(opti, warm, verbose, name, solver=DEFAULT_SOLVER):
+def _solve(opti, warm, verbose, name, solver=CASADI_DEFAULT_SOLVER):
     """Solve and raise a descriptive error (sub-problem name + solver status)."""
     if warm.cfg != (verbose, solver):
         _configure_solver(opti, verbose, solver)
@@ -109,7 +105,7 @@ def _solve(opti, warm, verbose, name, solver=DEFAULT_SOLVER):
 # --------------------------------------------------------------------------- #
 # Sub-problems
 # --------------------------------------------------------------------------- #
-class ForceProblem(object):
+class ForceProblemCasadi(object):
     def __init__(self, locations, contact_plan, params):
         self.horizon = len(contact_plan)
         self.contact_plan = contact_plan
@@ -120,15 +116,15 @@ class ForceProblem(object):
     def setup(self):
         self.opti = ca.Opti()
         self.contacts = []  # numeric-force contacts
-        self.env = []
+        self.envs = []
         costs = []
 
         for i in range(self.horizon):
-            curr_mode, n = self.contact_plan[i]
+            cur_mode, n = self.contact_plan[i]
             curr_contacts, wrenches = [], []
 
-            for _ in curr_mode:
-                flc = FixedLocationContact(self.opti, self.params)
+            for _ in cur_mode:
+                flc = FixedLocationContactCasadi(self.opti, self.params)
                 curr_contacts.append(flc)
                 costs.append(flc.cost)
                 wrenches.append((flc.force, flc.torque))
@@ -139,7 +135,7 @@ class ForceProblem(object):
                 env.append(b)
                 costs.append(b.cost)
                 wrenches.append((b.force, b.torque))
-            self.env.append(env)
+            self.envs.append(env)
             self.contacts.append(curr_contacts)
 
             total_force = sum(w[0] for w in wrenches)
@@ -153,28 +149,27 @@ class ForceProblem(object):
     def update(self, contact_plan, locations):
         self.contact_plan = contact_plan
         self.locations = locations
-        opti = self.opti
 
         for i in range(self.horizon):
-            curr_mode, _ = self.contact_plan[i]
-            for c, s in enumerate(curr_mode):
-                self.contacts[i][c].set_values(opti, self.locations[i][c], s, self.params)
+            cur_mode, _ = self.contact_plan[i]
+            for c, s in enumerate(cur_mode):
+                self.contacts[i][c].set_values(self.opti, self.locations[i][c], s, self.params)
 
     def solve(self, verbose=False):
-        sol = _solve(self.opti, self.warm, verbose, "ForceProblem", self.params.get("qp_solver", DEFAULT_SOLVER))
+        sol = _solve(self.opti, self.warm, verbose, "ForceProblem", CASADI_DEFAULT_SOLVER)
         self._sol = sol
-        return float(sol.value(self.opti.f)), self.opti
+        return float(sol.value(self.opti.f))
 
     def get_forces(self):
         forces = []
         for i in range(self.horizon):
             force = [np.asarray(self._sol.value(c.force)).reshape(3) for c in self.contacts[i]]
-            force += [np.asarray(self._sol.value(b.force)).reshape(3) for b in self.env[i]]
+            force += [np.asarray(self._sol.value(b.force)).reshape(3) for b in self.envs[i]]
             forces.append(force)
         return forces
 
 
-class LocationProblem(object):
+class LocationProblemCasadi(object):
     def __init__(self, forces, contact_plan, params):
         self.horizon = len(contact_plan)
         self.contact_plan = contact_plan
@@ -186,9 +181,9 @@ class LocationProblem(object):
     def set_sticking_contact_flags(self):
         self.sticking_value[:] = 0.0
         for i in range(1, self.horizon):
-            curr_mode, _ = self.contact_plan[i]
+            cur_mode, _ = self.contact_plan[i]
             prev_mode, _ = self.contact_plan[i - 1]
-            for c, s in enumerate(curr_mode):
+            for c, s in enumerate(cur_mode):
                 self.sticking_value[i, c] = 1.0 if (s == prev_mode[c] and s != 0) else 0.0
 
     def setup(self):
@@ -200,18 +195,19 @@ class LocationProblem(object):
         costs = []
 
         for i in range(self.horizon):
-            curr_mode, n = self.contact_plan[i]
-            curr_contacts = []
+            cur_mode, n = self.contact_plan[i]
+            cur_contacts = []
 
-            for c, _ in enumerate(curr_mode):
+            for c, _ in enumerate(cur_mode):
                 prev = self.contacts[i - 1][c] if i >= 1 else None
-                ffc = FixedForceContact(self.opti, self.params, prev,
-                                        self.sticking[i, c] if i >= 1 else None)
-                curr_contacts.append(ffc)
+                ffc = FixedForceContactCasadi(self.opti, self.params, prev,
+                                              self.sticking[i, c] if i >= 1 else None)
+                cur_contacts.append(ffc)
                 costs.append(ffc.cost)
-            self.contacts.append(curr_contacts)
+            self.contacts.append(cur_contacts)
 
-            total_torque = sum(f.torque for f in curr_contacts) + self.environment_torque[i, :].T
+            # Note: Due to `sticking` constraint, ONLY `torque` (no force, which instead induces sliding) is taken into account for cost
+            total_torque = sum(f.torque for f in cur_contacts) + self.environment_torque[i, :].T
             costs.append(1e6 * ca.sumsqr(total_torque - self.params.traj_desired.total_torque[n]))
 
         self.opti.minimize(sum(costs))
@@ -224,14 +220,14 @@ class LocationProblem(object):
         self.opti.set_value(self.sticking, self.sticking_value)
 
         for i in range(self.horizon):
-            curr_mode, _ = self.contact_plan[i]
-            for c, s in enumerate(curr_mode):
+            cur_mode, _ = self.contact_plan[i]
+            for c, s in enumerate(cur_mode):
                 self.contacts[i][c].set_values(self.opti, self.forces[i][c], s, self.params)
 
     def solve(self, verbose=False):
-        sol = _solve(self.opti, self.warm, verbose, "LocationProblem", self.params.get("qp_solver", DEFAULT_SOLVER))
+        sol = _solve(self.opti, self.warm, verbose, "LocationProblem", CASADI_DEFAULT_SOLVER)
         self._sol = sol
-        return float(sol.value(self.opti.f)), self.opti
+        return float(sol.value(self.opti.f))
 
     def get_locations(self):
         locations = []
@@ -246,7 +242,7 @@ class LocationProblem(object):
 # --------------------------------------------------------------------------- #
 # Alternating (biconvex) solver -- unchanged logic
 # --------------------------------------------------------------------------- #
-class BiconvexProblem(object):
+class BiconvexProblemCasadi(object):
     """Alternates force (locations fixed) and location (forces fixed) solves.
 
     max_it >= 2 is required for accurate wrench balance: with a single pass the forces are
@@ -262,8 +258,16 @@ class BiconvexProblem(object):
         self.forces = initialize_forces(self.contact_plan, self.params)
         self.max_it = max_it
 
-        self.fp = ForceProblem(self.locations, self.contact_plan, self.params)
-        self.lp = LocationProblem(self.forces, self.contact_plan, self.params)
+        # Force problem: take locations as inputs
+        # -> outputs: forces to maintain contacts at such locations
+        # -> costs: fixed-location forces (such that `contact locations` can stay fixed, no `slipping` during the transport -> wrench to be within its friction cone) +
+        #           total traj wrench matching (with the MCTS contact plan)
+        self.fp = ForceProblemCasadi(self.locations, self.contact_plan, self.params)
+
+        # Location problem: take forces as inputs
+        # -> outputs: locations to apply such forces
+        # -> costs: fixed-force locations (such that `contact forces` can stay fixed, so `sticking/sliding` is well maintained during transport)
+        self.lp = LocationProblemCasadi(self.forces, self.contact_plan, self.params)
 
     def setup(self):
         self.fp.setup()
@@ -271,9 +275,12 @@ class BiconvexProblem(object):
 
     def update(self, contact_plan):
         self.contact_plan = contact_plan
+        # Force problem takes locations as input
         self.locations = initialize_locations(self.contact_plan, self.params)
-        self.forces = initialize_forces(self.contact_plan, self.params)
         self.fp.update(contact_plan, self.locations)
+
+        # Location problem takes forces as input
+        self.forces = initialize_forces(self.contact_plan, self.params)
         self.lp.update(contact_plan, self.forces)
         # different contact plan: last solution is not a good initial guess
         self.fp.warm.x = None
@@ -282,13 +289,16 @@ class BiconvexProblem(object):
     def solve(self, verbose=True):
         last_cost = 0
         for _ in range(self.max_it):
-            fp_cost, _ = self.fp.solve(verbose=verbose)
+            # Solve [Force problem] -> Feed [Location problem]
+            fp_cost = self.fp.solve(verbose=verbose)
             self.forces = self.fp.get_forces()
             self.lp.update(self.contact_plan, self.forces)
-            lp_cost, _ = self.lp.solve(verbose=verbose)
+
+            # Solve [Location problem] -> Feed [Force problem]
+            lp_cost = self.lp.solve(verbose=verbose)
             self.locations = self.lp.get_locations()
-            self.fp.update(self.contact_plan, self.locations)  # feed optimised locations back into the force problem
-            last_cost = fp_cost + lp_cost
+            self.fp.update(self.contact_plan, self.locations)
+            last_cost += fp_cost + lp_cost
 
         sol = DotMap()
         sol.cost = last_cost
@@ -311,70 +321,3 @@ class BiconvexProblem(object):
             rf.append(np.linalg.norm(f - self.params.traj_desired.total_force[n]))
             rt.append(np.linalg.norm(t - self.params.traj_desired.total_torque[n]))
         return np.array(rf), np.array(rt)
-
-
-def initialize_locations(contact_plan, params):
-    horizon = params.horizon
-    locations = []
-    for i in range(horizon):
-        location = []
-        mode = contact_plan[i][0]
-        for s in mode:
-            if s == 0:
-                location.append(np.zeros(3))
-            else:
-                location.append(np.mean(params.simplices[s - 1], axis=0))
-        location += [ec.location for ec in params.environment_contacts[i]]
-        locations.append(location)
-    return locations
-
-
-def initialize_forces(contact_plan, params):
-    horizon = params.horizon
-    forces = []
-    for i in range(horizon):
-        force = [np.zeros(3) for _ in contact_plan[i][0]]
-        force += [np.zeros(3) for _ in params.environment_contacts[i]]
-        forces.append(force)
-    return forces
-
-
-def transform_locations_world(locations_body, params):
-    q = params.traj_desired.q
-    locations_world = []
-    for n in range(params.horizon):
-        curr_pose = pin.XYZQUATToSE3(q[n])
-        p, R = curr_pose.translation, curr_pose.rotation
-        locations_world.append([p + R @ r for r in locations_body[n]])
-    return locations_world
-
-
-def transform_forces_world(forces_body, params):
-    q = params.traj_desired.q
-    forces_world = []
-    for n in range(params.horizon):
-        R = pin.XYZQUATToSE3(q[n]).rotation
-        forces_world.append([R @ f for f in forces_body[n]])
-    return forces_world
-
-
-def integrate_solution(sol, params, idx_start=None, idx_end=None):
-    if idx_start is None:
-        idx_start = 0
-    if idx_end is None:
-        idx_end = len(params.traj_desired.q)
-
-    traj_length = idx_end - idx_start
-    total_force = np.zeros((traj_length, 3))
-    total_torque = np.zeros((traj_length, 3))
-
-    pose_start = params.traj_desired.q[idx_start]
-    forces = sol.forces[idx_start:idx_end]
-    locations = sol.locations[idx_start:idx_end]
-
-    for n in range(traj_length):
-        total_force[n] = np.sum(forces[n], axis=0)
-        total_torque[n] = np.sum(np.cross(locations[n], forces[n]), axis=0)
-
-    return integrate_trajectory(pose_start, idx_start, idx_end,
-                                total_force, total_torque, params)

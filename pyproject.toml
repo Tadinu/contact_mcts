@@ -9,7 +9,56 @@ description = ""
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    # "casadi", # NOTE: Only uncomment upon reinstallation of casadi, otherwise uv.lock will redownload from PyPI upon `uv run`!
+    "nx-cugraph-cu13",
+    "dotmap",
+    "torch",
+    "torchvision",
+    "numpy",
+    "scipy",
+    "jupyter",
+    "cython",
+    "matplotlib",
+    "mujoco",
+    "tqdm",
+    "cvxpy",
+    "gurobipy",
+    "meshcat",
+    "networkx",
+    "pin"
 ]
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
+
+[tool.uv.sources]
+nx-cugraph-cu13 = { index = "nvidia" }
+
+[tool.uv]
+no-binary-package = ["casadi"]
+
+[tool.uv.extra-build-variables.casadi]
+CASADI_SETUP_CMAKE_ARGS = """\
+-DWITH_OPENMP=ON;\
+-DWITH_IPOPT=ON;\
+-DWITH_BUILD_IPOPT=ON;\
+-DWITH_MUMPS=ON;\
+-DWITH_BUILD_MUMPS=ON;\
+-DWITH_PROXQP=ON;\
+-DWITH_BUILD_PROXQP=ON;\
+-DWITH_OSQP=ON;\
+-DWITH_BUILD_OSQP=ON;\
+-DWITH_HIGHS=ON;\
+-DWITH_BUILD_HIGHS=ON;\
+-DWITH_BUILD_EIGEN3=ON;\
+-DWITH_BUILD_SIMDE=ON;\
+-DCMAKE_BUILD_TYPE=Release\
+"""
+
+[tool.uv.extra-build-dependencies]
+casadi = ["cmake>=3.28", "ninja"]
 
 [tool.setuptools.packages.find]
 where = ["."]
