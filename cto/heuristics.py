@@ -15,37 +15,40 @@ def contact_removed(curr_mode, next_mode):
     return np.count_nonzero(next_mode) < np.count_nonzero(curr_mode)
 
 
+def contact_feasible(i, s, n, params, env):
+    """IK + collision check for ONE manipulator `i` touching surface `s` at time step `n`."""
+    simplices = params.simplices[s - 1]
+    location = np.mean(simplices, axis=0)
+
+    curr_pose = pin.XYZQUATToSE3(params.traj_desired.q[n])
+    location_world = curr_pose.translation + curr_pose.rotation @ location
+
+    art_i = env.articulators[i]
+    # copies: pin_ik modifies q_init in place, which would silently drift config.q_home (shared class attribute)
+    q, status = pin_ik(art_i.pin_robot,
+                       location_world,
+                       art_i.main_ee_id,
+                       q_init=np.array(art_i.config.q_home, dtype=float),
+                       q_null=np.array(art_i.config.q_home, dtype=float))
+    if not status:
+        return False
+    env.set_box_pose(params.traj_desired.q[n])
+    return not env.collision_detectors[i].in_collision(q, margin=-0.03)
+
+
 def single_step_kinematic_feasibility(mode, n, params, env):
-    # single step reachability
-    for c, s in enumerate(mode):
+    """Same result as before, but each (manipulator, surface, time step) is evaluated only once:
+    the answer depends on nothing else (not on the other manipulator, not on the search history),
+    so it is memoised on the env. A search revisits the same few hundred combinations thousands of times."""
+    cache = env.kin_feasibility_cache
+    for i, s in enumerate(mode):
         if s != 0:
-            simplices = params.simplices[s - 1]
-            location = np.mean(simplices, axis=0)
-
-            curr_pose = pin.XYZQUATToSE3(params.traj_desired.q[n])
-            p = curr_pose.translation
-            R = curr_pose.rotation
-            location_world = p + R @ location
-
-            q, status = pin_ik(env.fingers[c].pin_robot,
-                               location_world,
-                               env.ee_ids[c],
-                               q_init=env.q_default,
-                               q_null=env.q_default)
-
-            if not status:
-                # print('ik failed')
-                # print(params.traj_desired.q[n])
-                # print(location_world)
+            key = (i, s, n)
+            ok = cache.get(key)
+            if ok is None:
+                ok = cache[key] = contact_feasible(i, s, n, params, env)
+            if not ok:
                 return False
-            else:
-                env.set_box_pose(params.traj_desired.q[n])
-                collision = env.collision_detectors[c].in_collision(q, margin=-0.03)
-                if collision:
-                    # print('in collsion')
-                    # print(params.traj_desired.q[n])
-                    # print(location_world)
-                    return False
     return True
 
 

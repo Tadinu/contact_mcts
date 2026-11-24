@@ -3,15 +3,18 @@ import numpy as np
 import pinocchio as pin
 from cto.objects import Cube
 from cto.trajectory import generate_trajectories
-import gurobipy as gp
+
+USE_CVXPY = False
 
 
 def get_default_params(object_urdf, robot_config, MIQP=False):
     params = DotMap()
+    params.use_cvxpy = USE_CVXPY
 
     # MIQP
     params.MIQP = MIQP
     if MIQP:
+        import gurobipy as gp
         with gp.Env(empty=True) as env:
             env.setParam('OutputFlag', 0)
             env.start()
@@ -45,14 +48,16 @@ def get_default_params(object_urdf, robot_config, MIQP=False):
     # contact
     params.n_contacts = 2
     params.contact_duration = 3
+    # Only for experiment since normally the solver already outputs the optimal way for multi-arms's contact plan!
+    params.require_full_contact = False
 
     # friction
     params.friction_coeff = 0.8
-    params.friction_coeff_plan = 0.5  # 0.4
+    params.friction_coeff_plan = 0.45  # 0.4
 
     # bounds
     params.max_location = 0.05
-    params.max_force = 10
+    params.max_force = 20
 
     # robot
     params.robot_config = robot_config

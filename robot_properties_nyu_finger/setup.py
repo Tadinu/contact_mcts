@@ -19,9 +19,9 @@ def find_resources(package_name):
     for (root, _, files) in walk(resources_dir):
         for afile in files:
             if (
-                afile != package_name
-                and not afile.endswith(".DS_Store")
-                and not afile.endswith(".py")
+                    afile != package_name
+                    and not afile.endswith(".DS_Store")
+                    and not afile.endswith(".py")
             ):
                 rel_dir = path.relpath(root, package_dir)
                 src = path.join(rel_dir, afile)
@@ -34,7 +34,7 @@ package_name = "robot_properties_nyu_finger"
 
 # Long description from the readme.
 with open(
-    path.join(path.dirname(path.realpath(__file__)), "readme.md"), "r"
+        path.join(path.dirname(path.realpath(__file__)), "readme.md"), "r"
 ) as fh:
     long_description = fh.read()
 
@@ -58,10 +58,10 @@ setup(
     install_requires=[
         "setuptools",
         "xacro",
-        "pybullet",
+        # "pybullet",
         "importlib_resources",
         "meshcat",
-        "bullet_utils",
+        # "bullet_utils",
     ],
     zip_safe=True,
     maintainer="mnaveau",
